@@ -15,6 +15,7 @@ use PHPStan\Type\Type;
 use PHPStan\Type\TypeTraverser;
 use PHPStan\Type\VerbosityLevel;
 use function array_key_exists;
+use function in_array;
 
 /**
  * Resolves the PHPDoc type strings of a signature without throwing.

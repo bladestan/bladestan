@@ -1,0 +1,17 @@
+# Included by the temporary config `bladestan:generate-signatures` runs PHPStan
+# with. customRulesetUsed silences the "no rule level" notice.
+parameters:
+    customRulesetUsed: true
+
+rules:
+    - Bladestan\Console\Extraction\ViewSignatureCollectedDataRule
+
+services:
+    -
+        class: Bladestan\Console\Extraction\ViewDataCollector
+        tags:
+            - phpstan.collector
+    -
+        class: Bladestan\Console\Extraction\TemplateFreeVariableCollector
+        tags:
+            - phpstan.collector
