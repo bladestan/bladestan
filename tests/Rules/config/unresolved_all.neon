@@ -1,0 +1,7 @@
+includes:
+    - configured_extension.neon
+
+parameters:
+    bladestan:
+        reportUnresolvedViewNames: true
+        reportUnresolvedRouteParameters: true

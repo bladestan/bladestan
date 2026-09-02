@@ -4,16 +4,16 @@ declare(strict_types=1);
 
 namespace Bladestan\NodeAnalyzer;
 
-use Bladestan\TemplateCompiler\ValueObject\RenderTemplateWithParameters;
+use Bladestan\ValueObject\RenderTemplateWithParameters;
 use Illuminate\Support\Facades\Response as ResponseFacades;
 use Illuminate\Support\Facades\View;
+use Illuminate\View\Component;
+use Livewire\Component as LivewireComponent;
 use PhpParser\Node\Expr\FuncCall;
 use PhpParser\Node\Expr\StaticCall;
 use PhpParser\Node\Identifier;
 use PhpParser\Node\Name;
-use PhpParser\Node\Scalar\String_;
 use PHPStan\Analyser\Scope;
-use ValueError;
 
 final class LaravelViewFunctionMatcher
 {
@@ -21,13 +21,12 @@ final class LaravelViewFunctionMatcher
         private readonly ViewDataParametersAnalyzer $viewDataParametersAnalyzer,
         private readonly MagicViewWithCallParameterResolver $magicViewWithCallParameterResolver,
         private readonly ClassPropertiesResolver $classPropertiesResolver,
+        private readonly ViewNameResolver $viewNameResolver,
     ) {
     }
 
     /**
      * @return list<RenderTemplateWithParameters>
-     *
-     * @throws ValueError
      */
     public function match(FuncCall|StaticCall $callLike, Scope $scope): array
     {
@@ -39,50 +38,72 @@ final class LaravelViewFunctionMatcher
             return $this->matchView($callLike, $scope);
         }
 
+        if (! $callLike instanceof StaticCall || ! $callLike->name instanceof Identifier) {
+            return [];
+        }
+
         // View::make('', []);
-        // ResponseFacades::view('', []);
-        if ($callLike instanceof StaticCall
-            && $callLike->class instanceof Name
-            && $callLike->name instanceof Identifier
-            && ((string) $callLike->class === View::class && (string) $callLike->name === 'make'
-                || (string) $callLike->class === ResponseFacades::class && (string) $callLike->name === 'view')
-        ) {
+        if ($callLike->name->name === 'make' && CallArguments::isStaticCallOn($callLike, View::class, $scope)) {
             return $this->matchView($callLike, $scope);
+        }
+
+        // ResponseFacades::view('', []);
+        if ($callLike->name->name === 'view'
+            && CallArguments::isStaticCallOn($callLike, ResponseFacades::class, $scope)
+        ) {
+            return $this->matchResponse($callLike, $scope);
         }
 
         return [];
     }
 
     /**
-     * @return list<RenderTemplateWithParameters>
+     * A `with*` method called on the response is not about the view.
      *
-     * @throws ValueError
+     * @return list<RenderTemplateWithParameters>
+     */
+    private function matchResponse(StaticCall $staticCall, Scope $scope): array
+    {
+        $resolvedParameters = $this->viewDataParametersAnalyzer->resolveArgument($staticCall, 1, 'data', $scope);
+
+        $templates = [];
+        foreach ($this->viewNameResolver->resolveArgument($staticCall, 0, 'view', $scope) as $viewName) {
+            $templates[] = RenderTemplateWithParameters::fromResolved($viewName, $resolvedParameters);
+        }
+
+        return $templates;
+    }
+
+    /**
+     * @return list<RenderTemplateWithParameters>
      */
     private function matchView(FuncCall|StaticCall $callLike, Scope $scope): array
     {
-        if (count($callLike->getArgs()) < 1) {
+        $viewNames = $this->viewNameResolver->resolveArgument($callLike, 0, 'view', $scope);
+        if ($viewNames === []) {
             return [];
         }
 
-        $template = $callLike->getArgs()[0]
-            ->value;
-        if (! $template instanceof String_) {
-            return [];
-        }
+        $data = $this->magicViewWithCallParameterResolver->resolve($callLike, $scope)
+            ->withFallback($this->viewDataParametersAnalyzer->resolveFactoryData($callLike, 1, $scope));
 
-        $args = $callLike->getArgs();
-
-        $parametersArray = $this->magicViewWithCallParameterResolver->resolve($callLike, $scope);
-
-        if (count($args) === 2) {
-            $parametersArray += $this->viewDataParametersAnalyzer->resolveParametersArray($args[1], $scope);
-        }
-
+        // Other classes, such as controllers, pass nothing of their own.
         if ($scope->isInClass()) {
-            $nativeReflection = $scope->getClassReflection();
-            $parametersArray += $this->classPropertiesResolver->resolve($nativeReflection, $scope);
+            $classReflection = $scope->getClassReflection();
+            if ($classReflection->is(Component::class) || $classReflection->is(LivewireComponent::class)) {
+                $data = $data->withFallback(
+                    $this->classPropertiesResolver->resolveForComponentView($callLike, $classReflection, $scope),
+                );
+            }
         }
 
-        return [new RenderTemplateWithParameters($template->value, $parametersArray)];
+        $forwardsScope = $this->viewDataParametersAnalyzer->forwardsScope($callLike, 1);
+
+        $templates = [];
+        foreach ($viewNames as $viewName) {
+            $templates[] = RenderTemplateWithParameters::fromResolved($viewName, $data, forwardsScope: $forwardsScope);
+        }
+
+        return $templates;
     }
 }

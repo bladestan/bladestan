@@ -1,0 +1,6 @@
+includes:
+    - configured_extension.neon
+
+parameters:
+    bladestan:
+        reportUnresolvedData: false

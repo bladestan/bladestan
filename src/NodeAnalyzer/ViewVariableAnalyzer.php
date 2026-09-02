@@ -4,29 +4,21 @@ declare(strict_types=1);
 
 namespace Bladestan\NodeAnalyzer;
 
+use Bladestan\ValueObject\ResolvedParameters;
 use Illuminate\Contracts\Support\Arrayable;
 use PhpParser\Node\Expr;
 use PHPStan\Analyser\Scope;
 use PHPStan\Reflection\ParametersAcceptorSelector;
-use PHPStan\Type\Constant\ConstantIntegerType;
-use PHPStan\Type\Constant\ConstantStringType;
 use PHPStan\Type\ObjectType;
-use PHPStan\Type\Type;
-use ValueError;
 
 final class ViewVariableAnalyzer
 {
     /**
-     * Resolve view function call if the data is a variable.
-     *
-     * @return array<string, Type>
-     *
-     * @throws ValueError
+     * Resolve any expression to a variable-name-to-type map through its PHPStan
+     * type. Unresolved unless that is made up of constant arrays.
      */
-    public function resolve(Expr $expr, Scope $scope): array
+    public function resolve(Expr $expr, Scope $scope): ResolvedParameters
     {
-        $parametersArray = [];
-
         $type = $scope->getType($expr);
 
         $objectType = new ObjectType(Arrayable::class);
@@ -39,16 +31,28 @@ final class ViewVariableAnalyzer
             )->getReturnType();
         }
 
-        $constantArrays = $type->getConstantArrays();
+        $alternatives = [];
+        foreach ($type->getConstantArrays() as $constantArrayType) {
+            $optionalKeys = $constantArrayType->getOptionalKeys();
+            $valueTypes = $constantArrayType->getValueTypes();
 
-        if (count($constantArrays) !== 1) {
-            return $parametersArray;
+            $parameters = [];
+            $conditional = [];
+            foreach ($constantArrayType->getKeyTypes() as $index => $keyType) {
+                $name = $keyType->getValue();
+                if (! is_string($name)) {
+                    continue;
+                }
+
+                $parameters[$name] = $valueTypes[$index];
+                if (in_array($index, $optionalKeys, true)) {
+                    $conditional[] = $name;
+                }
+            }
+
+            $alternatives[] = new ResolvedParameters($parameters, true, $conditional);
         }
 
-        $keyTypes = array_map(function (ConstantIntegerType|ConstantStringType $keyType): string {
-            return (string) $keyType->getValue();
-        }, $constantArrays[0]->getKeyTypes());
-
-        return array_combine($keyTypes, $constantArrays[0]->getValueTypes());
+        return ResolvedParameters::fromAlternatives($alternatives);
     }
 }
