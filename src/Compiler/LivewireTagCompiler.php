@@ -79,6 +79,7 @@ class LivewireTagCompiler
 
             $attributes = $this->arrayStringToArrayConverter->convert($this->standard->prettyPrintExpr($params));
             $attributes = collect($attributes)
+                ->reject(fn (string $value, string $key): bool => self::isReservedParam($key))
                 ->mapWithKeys(fn (string $value, string $key): array => [
                     Str::camel($key) => $value,
                 ])
@@ -167,6 +168,16 @@ class LivewireTagCompiler
         }
 
         return "\$component = new {$class}();{$mount}{$properties}";
+    }
+
+    /**
+     * Parameters that configure the tag and never reach the component. Mirrors
+     * HandleComponents::isReservedParam().
+     */
+    private static function isReservedParam(string $key): bool
+    {
+        return in_array($key, ['lazy', 'defer', 'lazy.bundle', 'defer.bundle', 'wire:ref'], true)
+            || str_starts_with($key, '@');
     }
 
     private function getComponentClass(string $view): string
