@@ -14,21 +14,9 @@ use Throwable;
 /**
  * Boots the project's Laravel application, once per process.
  *
- * Everything Bladestan asks Laravel — which directories hold views, how a view
- * name maps to a file, what the Blade compiler is — needs a booted
- * application. PHPStan's bootstrap phase used to be the only place that asked,
- * so bootstrap.php could boot the application inline and every later caller
- * could assume one was running. That is no longer true: the analyse command
- * defers bootstrap files until after the result cache has been restored, so
- * the result-cache meta extension runs first and finds a bare container with
- * no core bindings in it. Anything that needs an application boots it through
- * here instead, and whichever caller runs first pays for the boot.
- *
- * The boot is latched to the process that performed it: PHPStan forks parallel
- * workers from the main process and runs the bootstrap files again in each
- * one, deliberately, so that resources the application opens are per-worker
- * rather than inherited across a fork. A worker therefore boots its own
- * application instead of reusing the one it inherited.
+ * Not left to bootstrap.php, because PHPStan asks the result-cache value
+ * extensions for values before it runs bootstrap files. A forked worker boots
+ * its own application rather than sharing the parent's connections.
  */
 final class ApplicationBooter
 {

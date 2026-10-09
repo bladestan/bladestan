@@ -232,11 +232,7 @@ final class SignatureExtractor
     }
 
     /**
-     * Extract the signature-relevant slices of a blade file: the signature
-     * docblock, @extends directives, and @props declarations. Used by the
-     * result-cache meta extension — hashing only these slices means template
-     * *body* edits don't invalidate the whole result cache (those are tracked
-     * via the compiled file's own hash).
+     * Hashed for the result cache, so that editing a template's body does not re-analyse its callers.
      */
     public function extractSignatureRelevantContent(string $bladeContent): string
     {

@@ -65,6 +65,10 @@ final class ViewCallSiteRuleTest extends RuleTestCase
             ],
         ]];
 
+        yield [__DIR__ . '/Fixture/view-call-site-shared-unresolved.php', [
+            ['Template context.shared-wrong-type-unresolved requires parameter $errors, but the data passed to it cannot be fully determined.', 8, self::UNRESOLVED_DATA_TIP],
+        ]];
+
         yield [__DIR__ . '/Fixture/view-call-site-wrong-type.php', [
             ['Template signed-template expects parameter $title of type string, but int given.', 9],
         ]];
@@ -167,6 +171,31 @@ final class ViewCallSiteRuleTest extends RuleTestCase
 
         yield [__DIR__ . '/Fixture/view-call-site-extends-before-signature.php', [
             ['Template context.extends-first requires parameter $heading of type string, but it was not provided.', 9],
+        ]];
+
+        yield [__DIR__ . '/Fixture/view-call-site-reserved-names.php', [
+            ['Template context.shared-wrong-type expects parameter $errors of type string, but Illuminate\Support\ViewErrorBag given by the data shared with every view.', 13],
+            ['Template context.component-only requires parameter $slot of type \Illuminate\View\ComponentSlot, but it was not provided.', 14],
+            ['Template context.component-only requires parameter $attributes of type \Illuminate\View\ComponentAttributeBag, but it was not provided.', 14],
+            ['Template context.component-only requires parameter $componentName of type string, but it was not provided.', 14],
+            ['Template context.loop requires parameter $loop of type \stdClass, but it was not provided.', 15],
+        ]];
+
+        // Blade sets $loop back to that of the outer loop, here null.
+        yield [__DIR__ . '/../skeleton/resources/views/context/loop-include.blade.php', [
+            ['Template context.loop-wrong-type expects parameter $loop of type string, but Bladestan\ValueObject\Loop given by the surrounding scope.', 3],
+            ['Template context.loop expects parameter $loop of type \stdClass, but null given by the surrounding scope.', 5],
+        ]];
+
+        // A layout's composer does not reach the child.
+        yield [__DIR__ . '/Fixture/view-call-site-composer.php', [
+            ['Template context.composed-wrong-type expects parameter $fromComposer of type int, but string given by a view composer.', 11],
+            ['Template context.composed-child-needs-layout-data requires parameter $fromLayoutComposer of type string, but it was not provided.', 13],
+            ['Template context.composed-failing requires parameter $fromComposer, but the data passed to it cannot be fully determined.', 14, self::UNRESOLVED_DATA_TIP],
+        ]];
+
+        yield [__DIR__ . '/../skeleton/resources/views/context/composed-include.blade.php', [
+            ['Template context.composed-wrong-type expects parameter $fromComposer of type int, but string given by a view composer.', 2],
         ]];
 
         // Only the view a component renders as gets its properties.

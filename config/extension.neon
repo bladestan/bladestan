@@ -95,13 +95,14 @@ services:
         tags:
             - phpstan.rules.rule
 
-    # Templates are analysed as themselves: PHPStan discovers a `.blade.php`
-    # file like any other `*.php` file and asks the routing parser for its
-    # statements, which is where the template is compiled. Registering here in
-    # place of PHPStan's own `pathRoutingParser` is the only seam that exists
-    # for handing PHPStan different content for a file; the `!` resets the
-    # definition instead of merging with PHPStan's arguments. Every non-template
-    # file is routed by the original parser, kept below under its own name.
+    -
+        class: Bladestan\Rules\TemplateCompilationDependencyRule
+        tags:
+            - phpstan.rules.rule
+
+    # Replaces PHPStan's own parser service (`!` discards its definition) to
+    # compile templates when PHPStan asks for their statements. The original is
+    # kept below for all other files.
     pathRoutingParser!:
         class: Bladestan\PhpParser\BladeTemplateParser
         arguments:
@@ -142,6 +143,8 @@ services:
     - Bladestan\NodeAnalyzer\MagicViewWithCallParameterResolver
     - Bladestan\NodeAnalyzer\ClassPropertiesResolver
     - Bladestan\NodeAnalyzer\ValueResolver
+    - Bladestan\Compiler\ViewDataResolver
+    - Bladestan\Laravel\BladeEnvironmentDescriber
     - Bladestan\Compiler\BladeToPHPCompiler
     - Bladestan\Compiler\ComponentScopeResolver
     - Bladestan\Compiler\PropsResolver
@@ -161,7 +164,16 @@ services:
         tags:
             - phpstan.parser.richParserNodeVisitor
 
+    # What results depend on besides code PHPStan can see. The rules declare
+    # these per file, so a change only re-analyses the files it affects.
     -
-        class: Bladestan\PHPStan\BladeSignatureCacheMetaExtension
+        class: Bladestan\PHPStan\TemplateSignatureValueExtension
+        arguments:
+            currentWorkingDirectory: %currentWorkingDirectory%
         tags:
-            - phpstan.resultCacheMetaExtension
+            - phpstan.resultCacheValueExtension
+
+    -
+        class: Bladestan\PHPStan\BladeEnvironmentValueExtension
+        tags:
+            - phpstan.resultCacheValueExtension

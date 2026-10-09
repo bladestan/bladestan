@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Bladestan\NodeAnalyzer;
 
+use Bladestan\PHPStan\BladeEnvironmentValueExtension;
 use InvalidArgumentException;
 use PhpParser\Node\Arg;
 use PhpParser\Node\Expr\CallLike;
+use PHPStan\Analyser\DependencyTracker;
 use PHPStan\Analyser\Scope;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
@@ -68,7 +70,7 @@ final class ViewNameResolver
                 return [null];
             }
 
-            $names = [...$names, ...$this->renderedOf($constantArray->getValueTypes())];
+            $names = [...$names, ...$this->renderedOf($constantArray->getValueTypes(), $scope)];
         }
 
         return array_values(array_unique($names, SORT_REGULAR));
@@ -78,7 +80,7 @@ final class ViewNameResolver
      * @param array<Type> $candidates
      * @return list<string|null>
      */
-    private function renderedOf(array $candidates): array
+    private function renderedOf(array $candidates, Scope $scope): array
     {
         $fallback = array_pop($candidates);
         if (! $fallback instanceof Type) {
@@ -89,7 +91,7 @@ final class ViewNameResolver
         foreach ($candidates as $candidate) {
             $isRendered = true;
             foreach ($this->namesIn($candidate) as $name) {
-                if ($name === null || $this->exists($name)) {
+                if ($name === null || $this->exists($name, $scope)) {
                     $names[] = $name;
                 }
 
@@ -104,13 +106,24 @@ final class ViewNameResolver
         return [...$names, ...$this->namesIn($fallback)];
     }
 
-    private function exists(string $viewName): bool
+    private function exists(string $viewName, Scope $scope): bool
     {
+        // Creating or removing the view changes which candidate is rendered.
+        if ($scope instanceof DependencyTracker) {
+            $scope->trackValueDependency(BladeEnvironmentValueExtension::class, BladeEnvironmentValueExtension::FINDER);
+        }
+
         try {
             $this->templateFilePathResolver->resolveExistingFilePath($viewName);
 
             return true;
         } catch (InvalidArgumentException) {
+            if ($scope instanceof DependencyTracker) {
+                foreach ($this->templateFilePathResolver->candidateFilePathsBefore($viewName, null) as $candidate) {
+                    $scope->trackFileDependency($candidate);
+                }
+            }
+
             return false;
         }
     }

@@ -7,21 +7,31 @@ namespace Bladestan\Rules;
 use Bladestan\Compiler\PropsResolver;
 use Bladestan\Compiler\SignatureMerger;
 use Bladestan\Compiler\TypeStringValidator;
+use Bladestan\Compiler\ViewDataResolver;
 use Bladestan\NodeAnalyzer\BladeScopeVariables;
 use Bladestan\NodeAnalyzer\RenderSiteMatcher;
 use Bladestan\NodeAnalyzer\TemplateFilePathResolver;
+use Bladestan\PHPStan\BladeEnvironmentValueExtension;
+use Bladestan\PHPStan\TemplateSignatureValueExtension;
+use Bladestan\ValueObject\Loop;
+use Bladestan\ValueObject\MergedSignature;
 use Bladestan\ValueObject\RenderTemplateWithParameters;
+use Illuminate\View\ViewName;
 use InvalidArgumentException;
 use PhpParser\Node;
 use PhpParser\Node\Expr\CallLike;
+use PHPStan\Analyser\DependencyTracker;
 use PHPStan\Analyser\Scope;
 use PHPStan\Rules\IdentifierRuleError;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleErrorBuilder;
 use PHPStan\Rules\RuleLevelHelper;
+use PHPStan\Type\ObjectType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
 use PHPStan\Type\VerbosityLevel;
+use stdClass;
+use Throwable;
 
 /**
  * Validates the data passed to a template against its merged signature.
@@ -33,11 +43,22 @@ final class ViewCallSiteRule implements Rule
 {
     private const UNRESOLVED_DATA_TIP = 'Pass the variables by name where the view is created, or type the data as an array shape, such as array{title: string}.';
 
+    /**
+     * @var array<string, Type>|null
+     */
+    private ?array $sharedData = null;
+
+    /**
+     * @var array<string, array<string, Type>|null>
+     */
+    private array $composedData = [];
+
     public function __construct(
         private readonly RenderSiteMatcher $renderSiteMatcher,
         private readonly TemplateFilePathResolver $templateFilePathResolver,
         private readonly SignatureMerger $signatureMerger,
         private readonly TypeStringValidator $typeStringValidator,
+        private readonly ViewDataResolver $viewDataResolver,
         private readonly RuleLevelHelper $ruleLevelHelper,
         private readonly PropsResolver $propsResolver,
         private readonly bool $reportUnresolvedData,
@@ -52,6 +73,7 @@ final class ViewCallSiteRule implements Rule
     }
 
     /**
+     * @param Scope&DependencyTracker $scope
      * @return list<IdentifierRuleError>
      */
     public function processNode(Node $node, Scope $scope): array
@@ -65,6 +87,7 @@ final class ViewCallSiteRule implements Rule
     }
 
     /**
+     * @param Scope&DependencyTracker $scope
      * @return list<IdentifierRuleError>
      */
     private function validateCallSite(
@@ -81,9 +104,18 @@ final class ViewCallSiteRule implements Rule
             ] : [];
         }
 
+        // What the view name resolves to is decided by the view finder's
+        // configuration, so a change there re-analyses this call site.
+        $scope->trackValueDependency(BladeEnvironmentValueExtension::class, BladeEnvironmentValueExtension::FINDER);
+
         try {
             $bladeFilePath = $this->templateFilePathResolver->resolveExistingFilePath($templateName);
         } catch (InvalidArgumentException $invalidArgumentException) {
+            // Creating any file the finder looked for makes the view exist.
+            foreach ($this->templateFilePathResolver->candidateFilePathsBefore($templateName, null) as $candidate) {
+                $scope->trackFileDependency($candidate);
+            }
+
             return [
                 RuleErrorBuilder::message($invalidArgumentException->getMessage())
                     ->identifier('bladestan.templateNotFound')
@@ -91,13 +123,17 @@ final class ViewCallSiteRule implements Rule
             ];
         }
 
-        // Validate against the merged signature (the template's own, combined
-        // with its @extends chain). A child that declares nothing of its own
-        // still inherits its layout's contract: Blade forwards the child's
-        // whole scope to the layout, so a call site missing a layout-required
-        // variable is just as broken as one missing the child's own.
+        // Creating a file the finder tries first would shadow the one found.
+        foreach ($this->templateFilePathResolver->candidateFilePathsBefore($templateName, $bladeFilePath) as $candidate) {
+            $scope->trackFileDependency($candidate);
+        }
+
+        // Includes the layouts' signatures even when the template has none,
+        // since Blade forwards its scope to the layout.
         $mergedSignature = $this->signatureMerger->mergeForTemplate($bladeFilePath);
         $templateSignature = $mergedSignature->signature;
+
+        TemplateSignatureValueExtension::track($scope, $mergedSignature);
 
         $errors = [];
 
@@ -187,36 +223,65 @@ final class ViewCallSiteRule implements Rule
                 continue;
             }
 
-            // Supplied by Blade itself.
-            if (BladeScopeVariables::isInternal($varName)) {
-                continue;
-            }
-
             // A surrounding component may provide what is in @aware.
             if (in_array($varName, $propsWithDefault, true) || in_array($varName, $awareNames, true)) {
                 continue;
             }
 
+            // Composers run last, so theirs replaces whatever else is passed.
+            [$composedType, $composersFailed] = $this->composedType($mergedSignature, $templateName, $varName, $scope);
+            $ambientType = $composedType;
+            $ambientSource = 'a view composer';
+
             // An @include also passes the surrounding scope. PHPStan considers
             // unknown variables at file level maybe-defined, so require
             // certainty.
-            if ($renderTemplateWithParameters->forwardsScope && $scope->hasVariableType($varName)->yes()) {
-                $scopeType = $scope->getVariableType($varName);
+            if (! $ambientType instanceof Type
+                && $renderTemplateWithParameters->forwardsScope
+                && $scope->hasVariableType($varName)
+                    ->yes()
+            ) {
+                $ambientType = $scope->getVariableType($varName);
+                $ambientSource = 'the surrounding scope';
+            }
+
+            if (! $ambientType instanceof Type) {
+                $scope->trackValueDependency(
+                    BladeEnvironmentValueExtension::class,
+                    BladeEnvironmentValueExtension::SHARED,
+                );
+                $ambientType = $this->sharedData()[$varName] ?? null;
+                $ambientSource = 'the data shared with every view';
+            }
+
+            if ($ambientType instanceof Type) {
                 $expectedType = $this->typeStringValidator->resolve($expectedTypeString);
                 assert($expectedType instanceof Type);
 
-                $accepts = $this->ruleLevelHelper->accepts($expectedType, $scopeType, $scope->isDeclareStrictTypes());
-                if (! $accepts->result && $renderTemplateWithParameters->hasUnresolvedData) {
+                // Typed as a class of ours to describe its properties, but it
+                // is a plain object at runtime.
+                if ((new ObjectType(Loop::class))->isSuperTypeOf($ambientType)->yes()
+                    && $expectedType->accepts(new ObjectType(stdClass::class), true)->yes()
+                ) {
+                    continue;
+                }
+
+                $accepts = $this->ruleLevelHelper->accepts($expectedType, $ambientType, $scope->isDeclareStrictTypes());
+                if (! $accepts->result
+                    && ! $composedType instanceof Type
+                    && ($renderTemplateWithParameters->hasUnresolvedData || $composersFailed)
+                ) {
                     // The data may replace it with a type that is accepted.
                     $undetermined[] = '$' . $varName;
                 } elseif (! $accepts->result) {
                     $errors[] = RuleErrorBuilder::message(
                         sprintf(
-                            'Template %s expects parameter $%s of type %s, but %s given by the surrounding scope.',
+                            'Template %s expects parameter $%s of type %s, but %s given by %s.',
                             $templateName,
                             $varName,
                             $expectedTypeString,
-                            $scopeType->describe(VerbosityLevel::typeOnly()),
+                            $ambientType->describe(VerbosityLevel::typeOnly()),
+                            $ambientSource,
                         ),
                     )
                         ->identifier('bladestan.parameterType')
@@ -227,7 +292,11 @@ final class ViewCallSiteRule implements Rule
                 continue;
             }
 
-            if ($renderTemplateWithParameters->hasUnresolvedData) {
+            if (BladeScopeVariables::isImplementationDetail($varName)) {
+                continue;
+            }
+
+            if ($renderTemplateWithParameters->hasUnresolvedData || $composersFailed) {
                 $undetermined[] = '$' . $varName;
                 continue;
             }
@@ -281,5 +350,64 @@ final class ViewCallSiteRule implements Rule
         }
 
         return $errors;
+    }
+
+    /**
+     * What a view composer gives a variable. It has to reach the first template
+     * in the `@extends` chain that declares it, since a layout does not pass
+     * anything back to its child.
+     *
+     * @param Scope&DependencyTracker $scope
+     * @return array{Type|null, bool} The type, and whether a composer that could have given one failed
+     */
+    private function composedType(
+        MergedSignature $mergedSignature,
+        string $templateName,
+        string $varName,
+        Scope $scope,
+    ): array {
+        $type = null;
+        $failed = false;
+        foreach ($mergedSignature->declarations as $declaration) {
+            $viewName = ViewName::normalize($declaration['viewName'] ?? $templateName);
+            $scope->trackValueDependency(
+                BladeEnvironmentValueExtension::class,
+                BladeEnvironmentValueExtension::composerKey($viewName),
+            );
+
+            $composed = $this->composedData($viewName);
+            $failed = $failed || $composed === null;
+            $type = $composed[$varName] ?? $type;
+
+            if (in_array($varName, $declaration['variables'], true)) {
+                break;
+            }
+        }
+
+        return [$type, $failed];
+    }
+
+    /**
+     * @return array<string, Type>|null Null when a composer fails, which is reported on the template
+     */
+    private function composedData(string $viewName): ?array
+    {
+        if (! array_key_exists($viewName, $this->composedData)) {
+            try {
+                $this->composedData[$viewName] = $this->viewDataResolver->composed($viewName);
+            } catch (Throwable) {
+                $this->composedData[$viewName] = null;
+            }
+        }
+
+        return $this->composedData[$viewName];
+    }
+
+    /**
+     * @return array<string, Type>
+     */
+    private function sharedData(): array
+    {
+        return $this->sharedData ??= $this->viewDataResolver->shared();
     }
 }

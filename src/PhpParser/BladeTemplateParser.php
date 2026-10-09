@@ -10,6 +10,7 @@ use Bladestan\Discovery\TemplateDiscovery;
 use Bladestan\Discovery\VendorDirectory;
 use Bladestan\Laravel\ApplicationBooter;
 use Bladestan\PhpParser\NodeVisitor\TemplateLineNumberNodeVisitor;
+use Bladestan\PHPStan\BladeEnvironmentValueExtension;
 use PhpParser\Node\Stmt;
 use PhpParser\Node\Stmt\Nop;
 use PhpParser\NodeTraverser;
@@ -32,6 +33,13 @@ final class BladeTemplateParser implements Parser
      * the AST so that they survive PHPStan's parser cache.
      */
     public const COMPILATION_ERRORS_ATTRIBUTE = 'bladestanCompilationErrors';
+
+    /**
+     * The `classes` and `environment` keys the compiled form depends on.
+     * TemplateCompilationDependencyRule declares them to the result cache,
+     * since a parser has no scope to do it with.
+     */
+    public const DEPENDENCIES_ATTRIBUTE = 'bladestanCompilationDependencies';
 
     private const TEMPLATE_SUFFIX = '.blade.php';
 
@@ -100,11 +108,17 @@ final class BladeTemplateParser implements Parser
         try {
             return $this->compileAndParse($file);
         } catch (Throwable $throwable) {
+            // Nothing says which input the failure came from, so any of the
+            // application-wide ones may be what fixes it.
             return $this->diagnosticOnly(sprintf(
                 'View [%s] could not be compiled: %s',
                 basename($file),
                 $throwable->getMessage(),
-            ), 'bladestan.compilation');
+            ), 'bladestan.compilation', [
+                BladeEnvironmentValueExtension::FINDER,
+                BladeEnvironmentValueExtension::COMPILER,
+                BladeEnvironmentValueExtension::SHARED,
+            ]);
         }
     }
 
@@ -124,6 +138,7 @@ final class BladeTemplateParser implements Parser
                     basename($file),
                 ),
                 'bladestan.unreachableTemplate',
+                [BladeEnvironmentValueExtension::FINDER],
             );
         }
 
@@ -149,6 +164,15 @@ final class BladeTemplateParser implements Parser
 
         $statements[0]->setAttribute(self::COMPILATION_ERRORS_ATTRIBUTE, $errors);
 
+        // The view name the template compiled under came from the view finder.
+        $statements[0]->setAttribute(self::DEPENDENCIES_ATTRIBUTE, [
+            'classes' => $phpFileContentsWithLineMap->classDependencies,
+            'environment' => [
+                BladeEnvironmentValueExtension::FINDER,
+                ...$phpFileContentsWithLineMap->environmentDependencies,
+            ],
+        ]);
+
         return $statements;
     }
 
@@ -173,15 +197,20 @@ final class BladeTemplateParser implements Parser
     }
 
     /**
+     * @param list<string> $environmentDependencies the configuration whose change may resolve the failure
      * @return list<Stmt>
      */
-    private function diagnosticOnly(string $message, string $identifier): array
+    private function diagnosticOnly(string $message, string $identifier, array $environmentDependencies): array
     {
         $nop = new Nop();
         $nop->setAttribute(self::COMPILATION_ERRORS_ATTRIBUTE, [[
             'message' => $message,
             'identifier' => $identifier,
         ]]);
+        $nop->setAttribute(self::DEPENDENCIES_ATTRIBUTE, [
+            'classes' => [],
+            'environment' => $environmentDependencies,
+        ]);
 
         return [$nop];
     }

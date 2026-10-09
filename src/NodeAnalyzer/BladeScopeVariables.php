@@ -8,8 +8,8 @@ use function in_array;
 use function str_starts_with;
 
 /**
- * Recognises variables Blade supplies itself, which are never missing at a call
- * site and never belong in a generated signature.
+ * Recognises variables Blade supplies itself, which never belong in a generated
+ * signature.
  *
  * `$message` is not one of them: only mail views get it, so the mail render
  * sites record it instead.
@@ -36,5 +36,14 @@ final class BladeScopeVariables
     public static function isInternal(string $name): bool
     {
         return str_starts_with($name, '__') || in_array($name, self::INTERNAL_NAMES, true);
+    }
+
+    /**
+     * The ones only compiled templates use, so which views have them is not
+     * worked out. Livewire documents `$__livewire`, so it is not one of them.
+     */
+    public static function isImplementationDetail(string $name): bool
+    {
+        return str_starts_with($name, '__') && $name !== '__livewire';
     }
 }

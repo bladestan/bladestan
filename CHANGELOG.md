@@ -38,6 +38,7 @@ analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
 
 ### Changed
 
+- PHPStan 2.3 or later is now required.
 - Your view directory (`resources/views`) must now be included in PHPStan's
   analysed `paths`.
 - Errors are reported against the `.blade.php` file and line where they occur,
@@ -48,6 +49,8 @@ analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
   to be written with literals to be checked.
 - `@includeFirst` and `View::first()` check the view that is actually rendered,
   as well as the fallback at the end of the list.
+- Changing a template no longer discards PHPStan's whole result cache. Only the
+  files the change affects are re-analysed.
 - Views rendered through Laravel's global facade aliases, such as `\View`, are
   checked.
 
@@ -71,6 +74,9 @@ analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
   resolved to the class that actually backs it.
 - Livewire's reserved tag parameters, such as `lazy` and `defer`, are no longer
   mistaken for component properties (#196).
+- Changing Blade configuration in a service provider, such as a custom
+  directive, shared view data, or a view composer, no longer leaves stale
+  results in PHPStan's result cache.
 
 ## [0.11.8] - 2026-08-01
 

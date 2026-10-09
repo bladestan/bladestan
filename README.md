@@ -49,7 +49,7 @@ That's it. PHPStan discovers your `.blade.php` files the way it discovers any ot
 
 The `paths` entry is required because PHPStan extensions cannot add analysed paths on their own. Leave it out and Bladestan tells you which directory is missing, so the mistake doesn't fail silently: call-site validation still works, but template bodies aren't analyzed. Silence that warning with `parameters.bladestan.reportUnanalysedTemplates: false` if it's intentional. Templates in Composer's `vendor/` directory are skipped, since you can't annotate those anyway. Package views you have published to `resources/views/vendor` are yours, so they are analyzed.
 
-Changing a template's signature re-analyzes everything, because PHPStan cannot see which `view()` calls depend on a template. That is conservative but correct, and a finer-grained invalidation is planned upstream in PHPStan.
+Editing a template's body re-analyzes only that template. Changing its signature re-analyzes it along with the files that render or extend it.
 
 Passing paths on the command line (`vendor/bin/phpstan analyse app/Http`) scopes the run to those paths, which leaves templates out of it, exactly as PHPStan skips every other file you didn't ask for. Run without the paths argument to analyze your templates again.
 
@@ -145,6 +145,8 @@ function show(array $data): View
 To fix it, pass the variables by name where the view is created, or describe the data as an array shape (`array{title: string, user: User, post: ?Post}`). A template without a signature requires nothing, so passing it such data is not reported.
 
 Data added with `->with()` has to be there wherever the view is returned. Adding it inside a closure counts as unknown, because the closure may never run.
+
+Data from `View::share()` and view composers counts as passed, and its type is checked too.
 
 These options control how strict this is:
 

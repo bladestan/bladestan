@@ -53,6 +53,13 @@ final class ComponentScopeResolver
 
     private readonly LivewireComponentClassResolver $livewireComponentClassResolver;
 
+    /**
+     * Includes missing classes, because creating one changes the scope.
+     *
+     * @var array<string, true>
+     */
+    private array $consultedClasses = [];
+
     public function __construct(
         private readonly BladeCompiler $bladeCompiler,
         private readonly PropsResolver $propsResolver,
@@ -70,6 +77,8 @@ final class ComponentScopeResolver
      */
     public function resolve(string $viewName, string $bladeContent): array
     {
+        $this->consultedClasses = [];
+
         // Livewire component views get $this, $_instance, and $__livewire (all
         // the component instance) plus the component's public properties, which
         // Livewire exposes to the view as plain variables.
@@ -98,6 +107,14 @@ final class ComponentScopeResolver
         $scope['attributes'] = '\\' . ComponentAttributeBag::class;
 
         return [...$scope, ...($props ?? [])];
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function getConsultedClasses(): array
+    {
+        return array_keys($this->consultedClasses);
     }
 
     private function isComponentView(string $viewName): bool
@@ -211,6 +228,7 @@ final class ComponentScopeResolver
             explode('.', $componentName),
         );
         $class = trim($namespace, '\\') . '\\' . implode('\\', $pieces);
+        $this->consultedClasses[$class] = true;
 
         if (class_exists($class) && is_subclass_of($class, $baseClass)) {
             /** @var class-string<T> $class */
@@ -231,12 +249,18 @@ final class ComponentScopeResolver
 
         $componentName = substr($viewName, strlen('livewire.'));
 
-        return $this->livewireComponentClassResolver->resolve($componentName)
-            ?? $this->buildComponentClass(
-                $this->livewireClassNamespace(),
-                $componentName,
-                LivewireComponent::class,
-            );
+        $registeredClass = $this->livewireComponentClassResolver->resolve($componentName);
+        if ($registeredClass !== null) {
+            $this->consultedClasses[$registeredClass] = true;
+
+            return $registeredClass;
+        }
+
+        return $this->buildComponentClass(
+            $this->livewireClassNamespace(),
+            $componentName,
+            LivewireComponent::class,
+        );
     }
 
     /**
