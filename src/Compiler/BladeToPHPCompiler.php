@@ -10,6 +10,7 @@ use Bladestan\PhpParser\ArrayStringToArrayConverter;
 use Bladestan\PhpParser\NodeVisitor\AddLoopVarTypeToForeachNodeVisitor;
 use Bladestan\PhpParser\NodeVisitor\AddSlotsToAnonymousComponentData;
 use Bladestan\PhpParser\NodeVisitor\DeleteInlineHTML;
+use Bladestan\PhpParser\NodeVisitor\RemoveBladeVariableVariableLoops;
 use Bladestan\PhpParser\NodeVisitor\RemoveLivewireCompilerArtifacts;
 use Bladestan\PhpParser\NodeVisitor\TransformEach;
 use Bladestan\PhpParser\NodeVisitor\TransformIncludes;
@@ -81,10 +82,12 @@ final class BladeToPHPCompiler
     /**
      * @param string $resolvedTemplateFilePath Absolute path to the .blade.php file
      * @param string $viewName Laravel view name (e.g. 'welcome', 'layouts.app')
+     * @param list<string> $otherViewNames Further names the template can be rendered under (e.g. 'layouts::app')
      */
     public function compileStandalone(
         string $resolvedTemplateFilePath,
         string $viewName,
+        array $otherViewNames = [],
     ): PhpFileContentsWithLineMap {
         $this->errors = [];
 
@@ -102,6 +105,7 @@ final class BladeToPHPCompiler
         // The signature is re-emitted as @var annotations below, so strip it
         // here. Stripped blocks leave blank lines to keep line numbers intact.
         $templateSignature = $this->signatureExtractor->extract($fileContents);
+        $declaredComponentClass = $this->signatureExtractor->extractComponentClass($fileContents);
         if ($this->signatureExtractor->countExplicitSignatures($fileContents) > 1) {
             $this->errors[] = [
                 'Multiple @bladestan-signature docblocks found; a template may declare only one. '
@@ -118,13 +122,22 @@ final class BladeToPHPCompiler
         // Parent requirements are enforced at the child's call sites by merging signatures.
         $fileContents = $this->signatureExtractor->stripExtends($fileContents, preserveLineCount: true);
 
-        // Variables Blade injects into a component body ($attributes, $slot,
-        // $componentName, @props). Read before compilation, since compiling
-        // consumes the @props directive. Empty for non-component templates.
-        $componentScope = $this->componentScopeResolver->resolve($viewName, $fileContents);
+        // Read before compiling, which consumes the @props directive.
+        $componentScope = $this->componentScopeResolver->resolve(
+            $viewName,
+            $fileContents,
+            $declaredComponentClass,
+            $templateSignature->getVariableType('this'),
+            $otherViewNames,
+        );
+        $this->errors = [...$this->errors, ...$this->componentScopeResolver->getErrors()];
 
-        // Get view composer data
-        $viewData = $this->getViewData($viewName);
+        // Composers are registered by name, and the template may be rendered under any of its names.
+        $viewNames = [$viewName, ...$otherViewNames];
+        $viewData = [];
+        foreach ($viewNames as $name) {
+            $viewData += $this->getViewData($name);
+        }
 
         $phpCode = "<?php\n\n" . $this->compile($resolvedTemplateFilePath, $fileContents);
         $phpCode = $this->resolveComponents($phpCode);
@@ -148,7 +161,7 @@ final class BladeToPHPCompiler
             [
                 BladeEnvironmentValueExtension::COMPILER,
                 BladeEnvironmentValueExtension::SHARED,
-                BladeEnvironmentValueExtension::composerKey($viewName),
+                ...array_map(BladeEnvironmentValueExtension::composerKey(...), $viewNames),
             ],
         );
     }
@@ -192,7 +205,12 @@ final class BladeToPHPCompiler
         try {
             return $this->viewDataResolver->composed($viewName);
         } catch (Throwable $throwable) {
-            $this->errors[] = [$throwable->getMessage(), 'bladestan.data'];
+            // A composer for every view fails once per name the template has.
+            $error = [$throwable->getMessage(), 'bladestan.data'];
+            if (! in_array($error, $this->errors, true)) {
+                $this->errors[] = $error;
+            }
+
             return [];
         }
     }
@@ -208,6 +226,7 @@ final class BladeToPHPCompiler
             $compiledBlade = $this->bladeCompiler->compileString($fileContents);
             $stmts = $this->traverseStmtsWithVisitors($compiledBlade, [
                 new RemoveLivewireCompilerArtifacts(),
+                new RemoveBladeVariableVariableLoops(),
                 new DeleteInlineHTML(),
                 new AddLoopVarTypeToForeachNodeVisitor(),
                 new TransformEach(),

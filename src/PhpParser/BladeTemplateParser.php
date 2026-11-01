@@ -46,9 +46,9 @@ final class BladeTemplateParser implements Parser
     private ?BladeToPHPCompiler $bladeToPHPCompiler = null;
 
     /**
-     * Absolute template path => Laravel view name.
+     * Absolute template path => the Laravel view names it can be rendered under.
      *
-     * @var array<string, string>|null
+     * @var array<string, non-empty-list<string>>|null
      */
     private ?array $viewNames = null;
 
@@ -128,8 +128,8 @@ final class BladeTemplateParser implements Parser
      */
     private function compileAndParse(string $file): array
     {
-        $viewName = $this->viewName($file);
-        if ($viewName === null) {
+        $viewNames = $this->viewNames($file);
+        if ($viewNames === []) {
             return $this->diagnosticOnly(
                 sprintf(
                     "Template %s is not reachable through any of Laravel's registered view paths, so it cannot be "
@@ -143,7 +143,7 @@ final class BladeTemplateParser implements Parser
         }
 
         $phpFileContentsWithLineMap = $this->compiler()
-            ->compileStandalone($file, $viewName);
+            ->compileStandalone($file, $viewNames[0], array_slice($viewNames, 1));
 
         $statements = array_values($this->compiledTemplateParser->parseString($phpFileContentsWithLineMap->phpFileContents));
 
@@ -164,7 +164,7 @@ final class BladeTemplateParser implements Parser
 
         $statements[0]->setAttribute(self::COMPILATION_ERRORS_ATTRIBUTE, $errors);
 
-        // The view name the template compiled under came from the view finder.
+        // The view names the template compiled under came from the view finder.
         $statements[0]->setAttribute(self::DEPENDENCIES_ATTRIBUTE, [
             'classes' => $phpFileContentsWithLineMap->classDependencies,
             'environment' => [
@@ -216,17 +216,18 @@ final class BladeTemplateParser implements Parser
     }
 
     /**
+     * @return list<string>
      * @throws Throwable
      */
-    private function viewName(string $file): ?string
+    private function viewNames(string $file): array
     {
         if ($this->viewNames === null) {
             ApplicationBooter::boot();
             $this->viewNames = $this->container->getByType(TemplateDiscovery::class)
-                ->discoverTemplates();
+                ->discoverViewNames();
         }
 
-        return $this->viewNames[$file] ?? $this->viewNames[realpath($file) ?: $file] ?? null;
+        return $this->viewNames[$file] ?? $this->viewNames[realpath($file) ?: $file] ?? [];
     }
 
     /**

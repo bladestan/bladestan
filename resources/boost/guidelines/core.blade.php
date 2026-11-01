@@ -33,10 +33,23 @@ error.
   runtime. A partial declares in its own signature every variable it uses; scope
   travels one level per signature, so if a partial forwards a variable to a
   deeper `@include` without using it, declare that variable too.
-- Components need no signature: `$slot`, `$attributes`, `@props`, and a class or
-  Livewire component's public members are typed automatically. Only add a
-  signature to type a prop, or, for a Livewire view resolved under a non-standard
-  name, to type the instance: `@var \App\Livewire\Dashboard $this`.
+- Most component templates (Blade and Livewire) need no signature. `$slot`,
+  `$attributes`, `@props` variables, and the public members of the component
+  class are typed automatically. Add a signature in only two cases:
+  - A prop needs a better type than its default value gives it. A prop without a
+    default is `mixed` until you declare it: `@var \App\Models\User $user`.
+  - The view's name does not match its component class, so Bladestan cannot
+    connect the two. For example, `App\View\Components\Redirect` is expected to
+    render `components.redirect`; if its `render()` returns `kiosk.redirect`
+    instead, name the class in the signature of `kiosk/redirect.blade.php`:
+
+        @php
+        /**
+         * @bladestan-signature
+         * @bladestan-component \App\View\Components\Redirect
+         */
+        @endphp
+
 - Verify with `vendor/bin/phpstan analyse`, which reports against the
   `.blade.php` file and line.
 @endverbatim

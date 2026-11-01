@@ -16,9 +16,9 @@ use UnexpectedValueException;
 final class TemplateDiscovery
 {
     /**
-     * @var array<string, string>|null
+     * @var array<string, non-empty-list<string>>|null
      */
-    private ?array $templateMap = null;
+    private ?array $viewNames = null;
 
     /**
      * @return array<string, string> absoluteFilePath => viewName
@@ -26,32 +26,57 @@ final class TemplateDiscovery
      */
     public function discoverTemplates(): array
     {
-        if (is_array($this->templateMap)) {
-            return $this->templateMap;
+        return array_map(static fn (array $viewNames): string => $viewNames[0], $this->discoverViewNames());
+    }
+
+    /**
+     * Every view name each template can be rendered under, namespaced ones
+     * first.
+     *
+     * Livewire registers `views/layouts` as a namespace, making one file both
+     * `layouts.app` and `layouts::app`. Laravel treats these as different
+     * views, with separate composers. A name that resolves to another file is
+     * only kept when the template has no other.
+     *
+     * @return array<string, non-empty-list<string>> absoluteFilePath => viewNames
+     * @throws UnexpectedValueException
+     */
+    public function discoverViewNames(): array
+    {
+        if (is_array($this->viewNames)) {
+            return $this->viewNames;
         }
 
         $finder = resolve(ViewFactory::class)->getFinder();
         assert($finder instanceof FileViewFinder);
 
-        $map = [];
-
-        // Default (non-namespaced) view paths
-        foreach ($finder->getPaths() as $path) {
-            $map = [...$map, ...$this->discoverInPath($path, null)];
-        }
-
-        // Namespaced (hinted) view paths
         /** @var array<string, array<string>> $hints */
         $hints = $finder->getHints();
+
+        $locations = [[null, $finder->getPaths()]];
         foreach ($hints as $namespace => $paths) {
+            $locations[] = [$namespace, $paths];
+        }
+
+        $owners = [];
+        $viewNames = [];
+        $shadowedNames = [];
+        foreach ($locations as [$namespace, $paths]) {
             foreach ($paths as $path) {
-                $map = [...$map, ...$this->discoverInPath($path, $namespace)];
+                foreach ($this->discoverInPath($path, $namespace) as $file => $viewName) {
+                    // A dot in the file name is a directory separator to the
+                    // finder, so it never finds such a file by its name.
+                    $isAddressable = ! str_contains(basename($file, '.blade.php'), '.');
+                    if ($isAddressable && ($owners[$viewName] ??= $file) === $file) {
+                        $viewNames[$file] = [$viewName, ...($viewNames[$file] ?? [])];
+                    } else {
+                        $shadowedNames[$file] = [$viewName];
+                    }
+                }
             }
         }
 
-        $this->templateMap = $map;
-
-        return $map;
+        return $this->viewNames = $viewNames + $shadowedNames;
     }
 
     /**

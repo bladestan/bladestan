@@ -57,6 +57,11 @@ final class SignatureExtractor
      */
     private const EXTENDS_REGEX = '/@extends\s*\(\s*[\'"]([^\'"]+)[\'"]\s*\)/';
 
+    /**
+     * For a component whose `render()` returns a view its name does not lead to.
+     */
+    private const COMPONENT_TAG = '@bladestan-component';
+
     private readonly Lexer $phpDocLexer;
 
     private readonly PhpDocParser $phpDocParser;
@@ -101,6 +106,20 @@ final class SignatureExtractor
         }
 
         return new TemplateSignature([]);
+    }
+
+    /**
+     * The class named with `@bladestan-component`, without a leading backslash.
+     * Not part of {@see TemplateSignature}, since it does not concern callers.
+     */
+    public function extractComponentClass(string $bladeContent): ?string
+    {
+        $docblock = $this->signatureDocblock($this->bladeInertRegionMasker->mask($bladeContent));
+        if ($docblock === null) {
+            return null;
+        }
+
+        return $this->componentClassIn($docblock);
     }
 
     /**
@@ -183,7 +202,7 @@ final class SignatureExtractor
             return $bladeContent;
         }
 
-        if ($this->extractVarTags($matches['docblock']) === []) {
+        if (! $this->isImplicitSignatureDocblock($matches['docblock'])) {
             return $bladeContent;
         }
 
@@ -296,7 +315,7 @@ final class SignatureExtractor
         }
 
         if (preg_match(self::FIRST_PHP_DOCBLOCK_REGEX, $maskedContent, $matches) === 1
-            && $this->extractVarTags($matches['docblock']) !== []
+            && $this->isImplicitSignatureDocblock($matches['docblock'])
         ) {
             return $matches['docblock'];
         }
@@ -304,15 +323,28 @@ final class SignatureExtractor
         return null;
     }
 
+    private function isImplicitSignatureDocblock(string $docblock): bool
+    {
+        return $this->extractVarTags($docblock) !== [] || $this->componentClassIn($docblock) !== null;
+    }
+
+    private function componentClassIn(string $docblock): ?string
+    {
+        $phpDocNode = $this->phpDocParser->parse(new TokenIterator($this->phpDocLexer->tokenize($docblock)));
+
+        foreach ($phpDocNode->getTagsByName(self::COMPONENT_TAG) as $phpDocTagNode) {
+            // The class name is the first word; anything after it is a description.
+            $class = ltrim(strtok(trim((string) $phpDocTagNode->value), " \t") ?: '', '\\');
+            if ($class !== '') {
+                return $class;
+            }
+        }
+
+        return null;
+    }
+
     /**
-     * Extract all @var Type declarations from a docblock string.
-     *
-     * Parsed with PHPStan's PHPDoc parser, so types are read exactly as the
-     * analysis will later interpret them, including closure signatures whose
-     * parameters carry `$` names and trailing tag descriptions. A @var whose
-     * type the parser rejects is recovered with a best-effort regex: the
-     * invalid type string must still enter the signature so the rule can
-     * report it instead of silently dropping the variable.
+     * An unparsable type is still recovered, by regex, so that it can be reported.
      *
      * @return array<string, string> Variable name => type string
      */

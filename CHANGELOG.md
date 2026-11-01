@@ -22,6 +22,8 @@ analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
   it.
 - `bladestan:generate-signatures` artisan command to generate signatures from
   existing usage.
+- `@bladestan-component` names the component a view belongs to, for a component
+  whose `render()` returns a view under another name.
 - Views rendered through `Mail::send()` and `Route::view()` are recognised.
 - What is passed to an anonymous component's tag is validated against the
   component's signature.

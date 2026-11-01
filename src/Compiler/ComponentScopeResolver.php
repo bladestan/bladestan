@@ -23,22 +23,7 @@ use ReflectionProperty;
 use Throwable;
 
 /**
- * Determines the extra variables in scope inside a component template's body,
- * so a standalone-compiled component is analyzed with the same scope Blade
- * gives it at runtime.
- *
- * A template signature declares what a caller must pass; it says nothing about
- * the variables Blade injects into a component body. Those are `$attributes`,
- * `$slot`, `$componentName`, every `@props` variable, and (for a class
- * component) the class's public properties and zero-argument public methods,
- * which Blade merges into the view. Without them, a component body that reads
- * `{{ $slot }}`, `{{ $attributes->merge(...) }}`, or `{{ $order->total }}`
- * reports undefined variables that no signature could fix.
- *
- * A template is treated as a component when it declares `@props` or its view
- * name is a component view (the `components.` convention or a registered
- * component namespace). When the view resolves to a component class, its public
- * members are added too. Types returned here are parser-safe PHPDoc strings.
+ * The variables Blade or Livewire injects into a component's body, which no signature declares.
  *
  * @see \Bladestan\Tests\Compiler\ComponentScopeResolverTest
  */
@@ -60,6 +45,11 @@ final class ComponentScopeResolver
      */
     private array $consultedClasses = [];
 
+    /**
+     * @var list<array{string, string}>
+     */
+    private array $errors = [];
+
     public function __construct(
         private readonly BladeCompiler $bladeCompiler,
         private readonly PropsResolver $propsResolver,
@@ -70,31 +60,96 @@ final class ComponentScopeResolver
     }
 
     /**
-     * The variables Blade adds to a component body as PHPDoc type strings, or an
-     * empty array when the template is not a component.
+     * Variable name => PHPDoc type, empty when the template is not a component. A class named by the signature wins
+     * over the one the view name leads to.
      *
+     * @param string|null $declaredClass The class the signature names with `@bladestan-component`
+     * @param string|null $thisType The type the signature declares for `$this`, which names a Livewire component's view
+     * @param list<string> $otherViewNames Further names the same template can be rendered under
      * @return array<string, string>
      */
-    public function resolve(string $viewName, string $bladeContent): array
-    {
+    public function resolve(
+        string $viewName,
+        string $bladeContent,
+        ?string $declaredClass = null,
+        ?string $thisType = null,
+        array $otherViewNames = [],
+    ): array {
+        $viewNames = [$viewName, ...$otherViewNames];
         $this->consultedClasses = [];
+        $this->errors = [];
 
-        // Livewire component views get $this, $_instance, and $__livewire (all
-        // the component instance) plus the component's public properties, which
-        // Livewire exposes to the view as plain variables.
-        $livewireClass = $this->resolveLivewireClass($viewName);
+        $props = $this->propsResolver->types($bladeContent);
+
+        if ($declaredClass !== null) {
+            $this->consultedClasses[$declaredClass] = true;
+
+            if ($this->isLivewireComponent($declaredClass)) {
+                return $this->livewireScope($declaredClass);
+            }
+
+            if (class_exists($declaredClass) && is_subclass_of($declaredClass, Component::class)) {
+                return $this->componentScope($props, $declaredClass);
+            }
+
+            $this->errors[] = [
+                "@bladestan-component names {$declaredClass}, which is not a Blade or Livewire component class.",
+                'bladestan.signature',
+            ];
+        }
+
+        $livewireClass = $this->livewireClassFromThisType($thisType)
+            ?? $this->firstResolved($viewNames, $this->resolveLivewireClass(...));
         if ($livewireClass !== null) {
             return $this->livewireScope($livewireClass);
         }
 
-        $props = $this->propsResolver->types($bladeContent);
-        if ($props === null && ! $this->isComponentView($viewName)) {
+        $backingClass = $this->firstResolved($viewNames, $this->resolveBackingClass(...));
+        $isUnderComponentDirectory = array_filter($viewNames, $this->isUnderComponentDirectory(...)) !== [];
+        if ($props === null && $backingClass === null && ! $isUnderComponentDirectory) {
             return [];
         }
 
+        return $this->componentScope($props, $backingClass);
+    }
+
+    /**
+     * @template T of object
+     * @param list<string> $viewNames
+     * @param callable(string): (class-string<T>|null) $resolveClass
+     * @return class-string<T>|null
+     */
+    private function firstResolved(array $viewNames, callable $resolveClass): ?string
+    {
+        foreach ($viewNames as $viewName) {
+            $class = $resolveClass($viewName);
+            if ($class !== null) {
+                return $class;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Problems from the last resolve() call, as message and identifier pairs.
+     *
+     * @return list<array{string, string}>
+     */
+    public function getErrors(): array
+    {
+        return $this->errors;
+    }
+
+    /**
+     * @param array<string, string>|null $props
+     * @param class-string<Component>|null $backingClass
+     * @return array<string, string>
+     */
+    private function componentScope(?array $props, ?string $backingClass): array
+    {
         // Lowest priority: an explicit @props entry or the template's signature wins.
         $scope = [];
-        $backingClass = $this->resolveBackingClass($viewName);
         if ($backingClass !== null) {
             $scope = $this->reflectMembers($backingClass);
         }
@@ -117,14 +172,40 @@ final class ComponentScopeResolver
         return array_keys($this->consultedClasses);
     }
 
-    private function isComponentView(string $viewName): bool
+    /**
+     * A class namespace does not count, because it says nothing about views that share its prefix.
+     */
+    private function isUnderComponentDirectory(string $viewName): bool
     {
         if (str_starts_with($viewName, 'components.')) {
             return true;
         }
 
-        foreach ($this->componentDirectoriesByPrefix() as $prefix => $directory) {
-            if ($this->componentNamesUnderNamespace($viewName, $prefix, $directory) !== []) {
+        // A directory registered with `Blade::anonymousComponentPath()` becomes a
+        // view namespace of its own, named by a hash.
+        foreach ($this->bladeCompiler->getAnonymousComponentPaths() as $anonymousComponentPath) {
+            if (is_array($anonymousComponentPath)
+                && is_string($anonymousComponentPath['prefixHash'] ?? null)
+                && str_starts_with($viewName, $anonymousComponentPath['prefixHash'] . '::')
+            ) {
+                return true;
+            }
+        }
+
+        foreach ($this->bladeCompiler->getAnonymousComponentNamespaces() as $prefix => $directory) {
+            if (! is_string($prefix) || ! is_string($directory)) {
+                continue;
+            }
+
+            $directoryPrefix = $this->directoryViewPrefix($directory);
+            if ($directoryPrefix === '') {
+                continue;
+            }
+
+            $rest = str_starts_with($viewName, $prefix . '::')
+                ? substr($viewName, strlen($prefix) + 2)
+                : $viewName;
+            if (str_starts_with($rest, $directoryPrefix . '.')) {
                 return true;
             }
         }
@@ -133,9 +214,16 @@ final class ComponentScopeResolver
     }
 
     /**
-     * Every registered component prefix, mapped to the anonymous-component
-     * directory rooted under it (an empty string when the prefix registers only
-     * a class namespace).
+     * `webshop::components` becomes `components`, the prefix component names
+     * get within the namespace.
+     */
+    private function directoryViewPrefix(string $directory): string
+    {
+        return str_replace('/', '.', trim(Str::afterLast($directory, '::'), '/'));
+    }
+
+    /**
+     * An empty string marks a prefix that only has a class namespace.
      *
      * @return array<string, string>
      */
@@ -198,9 +286,7 @@ final class ComponentScopeResolver
      */
     private function componentNamesUnderNamespace(string $viewName, string $prefix, string $directory): array
     {
-        // A directory registered as `webshop::components` is rooted at the view
-        // namespace, so match it against the remainder, which is already bare.
-        $directoryPrefix = str_replace('/', '.', trim(Str::afterLast($directory, '::'), '/'));
+        $directoryPrefix = $this->directoryViewPrefix($directory);
 
         if (! str_starts_with($viewName, $prefix . '::')) {
             return $directoryPrefix !== '' && str_starts_with($viewName, $directoryPrefix . '.')
@@ -261,6 +347,33 @@ final class ComponentScopeResolver
             $componentName,
             LivewireComponent::class,
         );
+    }
+
+    /**
+     * The Livewire component named by the signature's `$this` type, for a view
+     * that does not follow the `livewire.*` convention.
+     *
+     * @return class-string<LivewireComponent>|null
+     */
+    private function livewireClassFromThisType(?string $thisType): ?string
+    {
+        if ($thisType === null || preg_match('/^\\\\?([A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*)$/', $thisType, $matches) !== 1) {
+            return null;
+        }
+
+        $this->consultedClasses[$matches[1]] = true;
+
+        return $this->isLivewireComponent($matches[1]) ? $matches[1] : null;
+    }
+
+    /**
+     * @phpstan-assert-if-true class-string<LivewireComponent> $class
+     */
+    private function isLivewireComponent(string $class): bool
+    {
+        return class_exists(LivewireComponent::class)
+            && class_exists($class)
+            && is_subclass_of($class, LivewireComponent::class);
     }
 
     /**
