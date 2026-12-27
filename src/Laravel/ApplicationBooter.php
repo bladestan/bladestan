@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Bladestan\Laravel;
 
+use Composer\InstalledVersions;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Foundation\Application;
@@ -123,10 +124,12 @@ final class ApplicationBooter
             return require $applicationPath;
         }
 
-        // Installed at vendor/<vendor>/<package>/src/Laravel.
-        $projectRoot = dirname(__DIR__, 2 + 3);
-        if (file_exists($applicationPath = $projectRoot . '/bootstrap/app.php')) {
-            return require $applicationPath;
+        // Run from outside the project. PHPStan's own phar is listed too, but
+        // has no application.
+        foreach (InstalledVersions::getAllRawData() as $installed) {
+            if (file_exists($applicationPath = $installed['root']['install_path'] . '/bootstrap/app.php')) {
+                return require $applicationPath;
+            }
         }
 
         // Packages.

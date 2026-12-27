@@ -79,6 +79,8 @@ analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
 - Changing Blade configuration in a service provider, such as a custom
   directive, shared view data, or a view composer, no longer leaves stale
   results in PHPStan's result cache.
+- Projects that change where Composer installs packages, for example through
+  `vendor-dir`, are supported.
 
 ## [0.11.8] - 2026-08-01
 

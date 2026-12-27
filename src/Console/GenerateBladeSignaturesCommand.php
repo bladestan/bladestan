@@ -10,12 +10,14 @@ use Bladestan\Console\Extraction\ViewSignatureCollectedDataRule;
 use Bladestan\Discovery\TemplateDiscovery;
 use Bladestan\Discovery\VendorDirectory;
 use Bladestan\PhpParser\ArrayStringToArrayConverter;
+use Composer\InstalledVersions;
 use Illuminate\Console\Command;
 use Illuminate\Support\Str;
 use JsonException;
 use PhpParser\ConstExprEvaluator;
 use PhpParser\PrettyPrinter\Standard;
 use Symfony\Component\Process\Exception\ExceptionInterface as ProcessException;
+use Symfony\Component\Process\PhpExecutableFinder;
 use Symfony\Component\Process\Process;
 use Throwable;
 
@@ -34,7 +36,7 @@ final class GenerateBladeSignaturesCommand extends Command
      */
     protected $signature = 'bladestan:generate-signatures
         {--path=* : Directories or files to scan for render calls (default: the paths already configured in the PHPStan config)}
-        {--phpstan=vendor/bin/phpstan : Path to the PHPStan binary}
+        {--phpstan= : Path to the PHPStan binary (default: the one installed by Composer)}
         {--config= : PHPStan config file (auto-detected when omitted)}
         {--force : Refresh templates that already have a signature}
         {--dry-run : Report what would change without writing templates}';
@@ -290,7 +292,7 @@ final class GenerateBladeSignaturesCommand extends Command
         try {
             $process = new Process(
                 [
-                    $this->absolute($this->stringOption('phpstan')),
+                    ...$this->phpstanCommand(),
                     'analyse',
                     '--error-format=json',
                     '--no-progress',
@@ -485,6 +487,24 @@ final class GenerateBladeSignaturesCommand extends Command
         $lines[] = '@endphp';
 
         return implode("\n", $lines) . "\n";
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function phpstanCommand(): array
+    {
+        $binary = $this->stringOption('phpstan');
+        if ($binary !== '') {
+            return [$this->absolute($binary)];
+        }
+
+        // Run through PHP because Composer's Windows wrapper only exists in its
+        // bin directory, whose location is not known at runtime.
+        return [
+            (new PhpExecutableFinder())->find() ?: 'php',
+            InstalledVersions::getInstallPath('phpstan/phpstan') . '/phpstan',
+        ];
     }
 
     private function absolute(string $path): string
