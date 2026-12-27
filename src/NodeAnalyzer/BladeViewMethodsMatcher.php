@@ -4,26 +4,26 @@ declare(strict_types=1);
 
 namespace Bladestan\NodeAnalyzer;
 
-use Bladestan\TemplateCompiler\ValueObject\RenderTemplateWithParameters;
+use Bladestan\ValueObject\RenderTemplateWithParameters;
+use Bladestan\ValueObject\ResolvedParameters;
 use Illuminate\Contracts\Routing\ResponseFactory;
 use Illuminate\Contracts\View\Factory as ViewFactoryContract;
 use Illuminate\Http\Response;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Message;
 use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Support\Facades\View;
 use Illuminate\View\Component;
 use Illuminate\View\Factory as ViewFactory;
 use PhpParser\Node\Arg;
-use PhpParser\Node\Expr\Array_;
 use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Expr\StaticCall;
 use PhpParser\Node\Identifier;
-use PhpParser\Node\Scalar\String_;
 use PHPStan\Analyser\Scope;
 use PHPStan\Type\MixedType;
 use PHPStan\Type\ObjectType;
 use PHPStan\Type\Type;
 use PHPStan\Type\UnionType;
-use ValueError;
 
 final class BladeViewMethodsMatcher
 {
@@ -68,16 +68,9 @@ final class BladeViewMethodsMatcher
     private const TEXT = 'text';
 
     /**
-     * @var string
-     */
-    private const HTML = 'html';
-
-    /**
      * @var list<string>
      */
     private const VIEW_FACTORY_METHOD_NAMES = [self::MAKE, self::WHEN, self::UNLESS, self::FIRST, self::EACH];
-
-    private const MAILABLE_METHOD_NAMES = [self::VIEW, self::HTML, self::MARKDOWN, self::TEXT];
 
     private const MAIL_METHOD_NAMES = [self::VIEW, self::MARKDOWN, self::TEXT];
 
@@ -85,64 +78,98 @@ final class BladeViewMethodsMatcher
         private readonly ViewDataParametersAnalyzer $viewDataParametersAnalyzer,
         private readonly MagicViewWithCallParameterResolver $magicViewWithCallParameterResolver,
         private readonly ClassPropertiesResolver $classPropertiesResolver,
+        private readonly ViewNameResolver $viewNameResolver,
     ) {
     }
 
     /**
      * @return list<RenderTemplateWithParameters>
-     *
-     * @throws ValueError
      */
-    public function match(MethodCall $methodCall, Scope $scope): array
+    public function match(MethodCall|StaticCall $call, Scope $scope): array
     {
-        $methodName = $this->resolveName($methodCall);
-        if ($methodName === null) {
+        if (! $call->name instanceof Identifier) {
             return [];
         }
 
-        $calledOnType = $scope->getType($methodCall->var);
+        $methodName = $call->name->name;
+        if ($call instanceof MethodCall) {
+            $calledOnType = $scope->getType($call->var);
+        } elseif ($methodName !== self::MAKE && CallArguments::isStaticCallOn($call, View::class, $scope)) {
+            // LaravelViewFunctionMatcher handles View::make() like view().
+            $calledOnType = new ObjectType(ViewFactory::class);
+        } else {
+            return [];
+        }
 
         if (! $this->isCalledOnTypeABladeView($calledOnType, $methodName)) {
             return [];
         }
 
-        $templateNameArg = $this->findTemplateNameArg($methodName, $methodCall);
-        if (! $templateNameArg instanceof Arg || ! $templateNameArg->value instanceof String_) {
+        if ($methodName === self::EACH) {
+            return $this->matchEach($call, $scope);
+        }
+
+        $viewNames = $this->resolveViewNames($methodName, $call, $scope);
+        if ($viewNames === []) {
             return [];
         }
 
-        $template = $templateNameArg->value->value;
+        // A `with*` method called on a response is not about the view.
+        $data = $this->isClassWithViewMethod($calledOnType)
+            ? new ResolvedParameters([])
+            : $this->magicViewWithCallParameterResolver->resolve($call, $scope);
 
-        $parametersArray = $this->magicViewWithCallParameterResolver->resolve($methodCall, $scope);
-
+        $suppliedVariables = [];
         if ($this->isClassWithMessage($calledOnType)) {
-            $parametersArray += [
+            $suppliedVariables[] = 'message';
+            $data = $data->withFallback(new ResolvedParameters([
                 'message' => new ObjectType(Message::class),
+            ]));
+        }
+
+        $dataPosition = in_array($methodName, [self::WHEN, self::UNLESS], true) ? 2 : 1;
+        $isFactory = in_array($methodName, self::VIEW_FACTORY_METHOD_NAMES, true);
+        $data = $data->withFallback(
+            $isFactory
+                ? $this->viewDataParametersAnalyzer->resolveFactoryData($call, $dataPosition, $scope)
+                : $this->viewDataParametersAnalyzer->resolveArgument($call, $dataPosition, 'data', $scope),
+        );
+        $forwardsScope = $isFactory && $this->viewDataParametersAnalyzer->forwardsScope($call, $dataPosition);
+
+        $nativeReflection = $calledOnType->getObjectClassReflections()[0];
+        $classData = $nativeReflection->is(Component::class)
+            ? $this->classPropertiesResolver->resolveForComponentView($call, $nativeReflection, $scope)
+            : new ResolvedParameters($this->classPropertiesResolver->resolve($nativeReflection, $scope));
+        if ($nativeReflection->is(MailMessage::class)) {
+            // The message's own contents (its subject, lines and action), which
+            // Laravel hands to the view alongside the caller's data.
+            $suppliedVariables = [
+                ...$suppliedVariables,
+                ...array_keys(array_diff_key($classData->parameters, $data->parameters)),
             ];
         }
 
-        if ($methodName === self::EACH) {
-            $parametersArray += $this->getEachVariables($methodCall, $scope);
-        } else {
-            $arg = $this->findTemplateDataArgument($methodName, $methodCall);
-            if ($arg instanceof Arg) {
-                $parametersArray += $this->viewDataParametersAnalyzer->resolveParametersArray($arg, $scope);
-            }
+        $data = $data->withFallback($classData);
+
+        $templates = [];
+        foreach ($viewNames as $viewName) {
+            $templates[] = RenderTemplateWithParameters::fromResolved($viewName, $data, $suppliedVariables, $forwardsScope);
         }
 
-        $nativeReflection = $calledOnType->getObjectClassReflections()[0];
-        $parametersArray += $this->classPropertiesResolver->resolve($nativeReflection, $scope);
-
-        return [new RenderTemplateWithParameters($template, $parametersArray)];
+        return $templates;
     }
 
-    private function resolveName(MethodCall $methodCall): ?string
+    /**
+     * @return list<string|null>
+     */
+    private function resolveViewNames(string $methodName, MethodCall|StaticCall $call, Scope $scope): array
     {
-        if (! $methodCall->name instanceof Identifier) {
-            return null;
-        }
-
-        return $methodCall->name->name;
+        return match ($methodName) {
+            self::FIRST => $this->viewNameResolver->resolveFirst($call, 0, 'views', $scope),
+            self::WHEN, self::UNLESS => $this->viewNameResolver->resolveArgument($call, 1, 'view', $scope),
+            self::TEXT => $this->viewNameResolver->resolveArgument($call, 0, 'textView', $scope),
+            default => $this->viewNameResolver->resolveArgument($call, 0, 'view', $scope),
+        };
     }
 
     private function isClassWithViewMethod(Type $objectType): bool
@@ -166,19 +193,12 @@ final class BladeViewMethodsMatcher
 
     private function isCalledOnTypeABladeView(Type $objectType, string $methodName): bool
     {
-        if ((new ObjectType(ViewFactory::class))->isSuperTypeOf($objectType)->yes()) {
+        // view() is typed as the contract, which lacks most of the methods.
+        if ((new ObjectType(ViewFactoryContract::class))->isSuperTypeOf($objectType)->yes()) {
             return in_array($methodName, self::VIEW_FACTORY_METHOD_NAMES, true);
         }
 
-        if ((new ObjectType(ViewFactoryContract::class))->isSuperTypeOf($objectType)->yes()) {
-            return $methodName === self::MAKE;
-        }
-
-        if ((new ObjectType(Mailable::class))->isSuperTypeOf($objectType)->yes()) {
-            return in_array($methodName, self::MAILABLE_METHOD_NAMES, true);
-        }
-
-        if ((new ObjectType(MailMessage::class))->isSuperTypeOf($objectType)->yes()) {
+        if ($this->isClassWithMessage($objectType)) {
             return in_array($methodName, self::MAIL_METHOD_NAMES, true);
         }
 
@@ -190,84 +210,53 @@ final class BladeViewMethodsMatcher
     }
 
     /**
-     * @return array<string, Type>
+     * @return list<RenderTemplateWithParameters>
      */
-    private function getEachVariables(MethodCall $methodCall, Scope $scope): array
+    private function matchEach(MethodCall|StaticCall $call, Scope $scope): array
     {
-        $values = [];
+        $templates = [];
 
-        $args = $methodCall->getArgs();
-
-        $valueName = null;
-        if ($args[2]->value instanceof String_) {
-            $valueName = $args[2]->value->value;
+        $resolvedParameters = $this->resolveEachVariables($call, $scope);
+        foreach ($this->viewNameResolver->resolveArgument($call, 0, 'view', $scope) as $viewName) {
+            $templates[] = RenderTemplateWithParameters::fromResolved($viewName, $resolvedParameters);
         }
 
-        $type = $scope->getType($args[1]->value);
-        $constArray = $type->getConstantArrays() ?: $type->getArrays();
-        if (count($constArray) === 1) {
-            $constArray = $constArray[0];
-            $values['key'] = $constArray->getKeyType();
-            if ($valueName) {
-                $values[$valueName] = $constArray->getItemType();
-            }
-        } else {
-            $values['key'] = new MixedType();
-            if ($valueName) {
-                $values[$valueName] = new MixedType();
+        // Rendered without data when there are no items.
+        foreach ($this->viewNameResolver->resolve(CallArguments::find($call, 3, 'empty'), $scope) as $viewName) {
+            if ($viewName === null || ! str_starts_with($viewName, 'raw|')) {
+                $templates[] = RenderTemplateWithParameters::fromResolved($viewName, new ResolvedParameters([]));
             }
         }
 
-        return $values;
+        return $templates;
     }
 
-    private function findTemplateNameArg(string $methodName, MethodCall $methodCall): ?Arg
+    private function resolveEachVariables(MethodCall|StaticCall $call, Scope $scope): ResolvedParameters
     {
-        $args = $methodCall->getArgs();
+        $keyType = new MixedType();
+        $itemType = new MixedType();
 
-        if ($args === []) {
-            return null;
-        }
-
-        if (in_array($methodName, [self::VIEW, self::MAKE, self::EACH, self::HTML, self::MARKDOWN, self::TEXT], true)
-        ) {
-            return $args[0];
-        }
-
-        if ($methodName === self::FIRST && $args[0]->value instanceof Array_) {
-            // The last template is likely the safe fallback so use that so we don't complain about the optionals
-            $last = end($args[0]->value->items);
-            if (! $last) {
-                return null;
+        $items = CallArguments::find($call, 1, 'data');
+        if ($items instanceof Arg) {
+            $type = $scope->getType($items->value);
+            $arrays = $type->getConstantArrays() ?: $type->getArrays();
+            if (count($arrays) === 1) {
+                $keyType = $arrays[0]->getKeyType();
+                $itemType = $arrays[0]->getItemType();
             }
-
-            return new Arg($last->value);
         }
 
-        if ($methodName === self::WHEN || $methodName === self::UNLESS) {
-            return $args[1];
+        $itemNames = [];
+        $iterator = CallArguments::find($call, 2, 'iterator');
+        if ($iterator instanceof Arg) {
+            foreach ($scope->getType($iterator->value)->getConstantStrings() as $constantStringType) {
+                $itemNames[] = $constantStringType->getValue();
+            }
         }
 
-        return null;
-    }
-
-    private function findTemplateDataArgument(string $methodName, MethodCall $methodCall): ?Arg
-    {
-        $args = $methodCall->getArgs();
-
-        if (count($args) < 2) {
-            return null;
-        }
-
-        if (in_array($methodName, [self::VIEW, self::MAKE, self::FIRST, self::HTML, self::MARKDOWN, self::TEXT], true)
-        ) {
-            return $args[1];
-        }
-
-        if ($methodName === self::WHEN || $methodName === self::UNLESS) {
-            return $args[2];
-        }
-
-        return null;
+        return ResolvedParameters::oneOf($itemNames, $itemType)
+            ->withFallback(new ResolvedParameters([
+                'key' => $keyType,
+            ]));
     }
 }

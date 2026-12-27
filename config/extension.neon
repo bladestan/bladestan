@@ -1,54 +1,179 @@
-includes:
-    - template-compiler/services.neon
+parametersSchema:
+    bladestan: structure([
+        reportUnanalysedTemplates: bool()
+        reportUnresolvedData: bool()
+        reportUnresolvedViewNames: bool()
+        reportUnresolvedRouteParameters: bool()
+    ])
 
 parameters:
+    bladestan:
+        # Warn when a view directory is missing from `paths`. Set to false if
+        # you only want view() call-site validation.
+        reportUnanalysedTemplates: true
+
+        # Report data passed to a template with a signature when it cannot be
+        # determined whether it holds the required variables.
+        reportUnresolvedData: true
+
+        # Report a view name that cannot be determined, which leaves the call
+        # unchecked. Off because rendering a name held in a variable is common.
+        reportUnresolvedViewNames: false
+
+        # Report variables that Route::view() does not pass itself. Off because
+        # an enclosing route group may provide them as a route parameter.
+        reportUnresolvedRouteParameters: false
+
     bootstrapFiles:
         - ../bootstrap.php
 
-rules:
-    - Bladestan\Rules\BladeRule
+    # Noise from code Blade generates, which a template author cannot act on.
+    # Each entry matches the exact message, and only in templates.
+    ignoreErrors:
+        # A component body is wrapped in a closure that Blade forwards the whole
+        # component scope into ($errors, $__env, $app, $attributes, $componentName,
+        # ...), of which most bodies read only a few.
+        -
+            message: '#^Anonymous function has an unused use \$[^ ]+\.$#'
+            identifier: closure.unusedUse
+            path: *.blade.php
+            reportUnmatched: false
+        # @error('field') compiles to `$__errorArgs[1] ?? 'default'`, reading the
+        # optional error-bag slot that a single-argument @error never sets.
+        -
+            message: '#^Offset 1 on array\{''[^'']*''\} on left side of \?\? does not exist\.$#'
+            identifier: nullCoalesce.offset
+            path: *.blade.php
+            reportUnmatched: false
+        # Blade compiles @props default handling to `$prop = $prop ?? $default`,
+        # whose left side is never nullable once the prop has been extracted
+        # from the attribute bag.
+        -
+            message: '#^Expression on left side of \?\? is not nullable\.$#'
+            identifier: nullCoalesce.expr
+            path: *.blade.php
+            reportUnmatched: false
+        # Blade compiles a prop list without defaults (@props(['a', 'b'])) to a
+        # foreach over array_filter([...], 'is_string', ARRAY_FILTER_USE_KEY),
+        # whose integer keys always leave an empty array.
+        -
+            message: '#^Empty array passed to foreach\.$#'
+            identifier: foreach.emptyArray
+            path: *.blade.php
+            reportUnmatched: false
+        # Blade compiles @props prop extraction to a non-strict in_array($key,
+        # $propNames), which phpstan-strict-rules flags for the missing third
+        # argument. The array is Blade-built, so the author cannot make it strict.
+        -
+            message: '#^Call to function in_array\(\) requires parameter \#3 to be set\.$#'
+            path: *.blade.php
+            reportUnmatched: false
+        # Blade's @props block opens with `$attributes ??= new ComponentAttributeBag()`.
+        # The component scope declares $attributes, so that guard reads as redundant.
+        -
+            message: '#^Variable \$[^ ]+ on left side of \?\?= always exists and is not nullable\.$#'
+            path: *.blade.php
+            reportUnmatched: false
 
 services:
-    errorFormatter.blade:
-        class: Bladestan\ErrorReporting\PHPStan\ErrorFormatter\BladeTemplateErrorFormatter
+    -
+        class: Bladestan\Rules\ViewCallSiteRule
         arguments:
-            simpleRelativePathHelper: @simpleRelativePathHelper
-            showTipsOfTheDay: %tipsOfTheDay%
-            editorUrl: %editorUrl%
-            editorUrlTitle: %editorUrlTitle%
+            reportUnresolvedData: %bladestan.reportUnresolvedData%
+            reportUnresolvedViewNames: %bladestan.reportUnresolvedViewNames%
+            reportUnresolvedRouteParameters: %bladestan.reportUnresolvedRouteParameters%
+        tags:
+            - phpstan.rules.rule
+
+    -
+        class: Bladestan\Rules\TemplateCompilationErrorRule
+        tags:
+            - phpstan.rules.rule
+
+    -
+        class: Bladestan\Rules\TemplateSignatureMergeRule
+        tags:
+            - phpstan.rules.rule
+
+    -
+        class: Bladestan\Rules\TemplateCompilationDependencyRule
+        tags:
+            - phpstan.rules.rule
+
+    # Replaces PHPStan's own parser service (`!` discards its definition) to
+    # compile templates when PHPStan asks for their statements. The original is
+    # kept below for all other files.
+    pathRoutingParser!:
+        class: Bladestan\PhpParser\BladeTemplateParser
+        arguments:
+            wrappedParser: @bladestanInnerPathRoutingParser
+            compiledTemplateParser: @currentPhpVersionRichParser
+        autowired: false
+
+    bladestanInnerPathRoutingParser:
+        class: PHPStan\Parser\PathRoutingParser
+        arguments:
+            currentPhpVersionRichParser: @currentPhpVersionRichParser
+            currentPhpVersionSimpleParser: @currentPhpVersionSimpleParser
+            php8Parser: @php8Parser
+            singleReflectionFile: %singleReflectionFile%
+        autowired: false
 
     - PhpParser\PrettyPrinter\Standard
     - PhpParser\ConstExprEvaluator
-    - Illuminate\Filesystem\Filesystem
 
     - Bladestan\Laravel\View\BladeCompilerFactory
     -
         class: Illuminate\View\Compilers\BladeCompiler
         factory: ['@Bladestan\Laravel\View\BladeCompilerFactory', 'create']
 
-    - Bladestan\ViewRuleHelper
     - Bladestan\Blade\PhpLineToTemplateLineResolver
-    - Bladestan\ErrorReporting\Blade\TemplateErrorsFactory
     - Bladestan\NodeAnalyzer\TemplateFilePathResolver
+    - Bladestan\NodeAnalyzer\RenderSiteMatcher
     - Bladestan\NodeAnalyzer\LaravelViewFunctionMatcher
     - Bladestan\NodeAnalyzer\MailablesContentMatcher
     - Bladestan\NodeAnalyzer\BladeViewMethodsMatcher
+    - Bladestan\NodeAnalyzer\MailSendMatcher
+    - Bladestan\NodeAnalyzer\RouteViewMatcher
+    - Bladestan\NodeAnalyzer\AnonymousComponentMatcher
+    - Bladestan\NodeAnalyzer\ViewNameResolver
     - Bladestan\NodeAnalyzer\ViewDataParametersAnalyzer
     - Bladestan\NodeAnalyzer\ViewVariableAnalyzer
     - Bladestan\NodeAnalyzer\CompactFunctionCallParameterResolver
     - Bladestan\NodeAnalyzer\MagicViewWithCallParameterResolver
     - Bladestan\NodeAnalyzer\ClassPropertiesResolver
     - Bladestan\NodeAnalyzer\ValueResolver
+    - Bladestan\Compiler\ViewDataResolver
+    - Bladestan\Laravel\BladeEnvironmentDescriber
     - Bladestan\Compiler\BladeToPHPCompiler
+    - Bladestan\Compiler\ComponentScopeResolver
+    - Bladestan\Compiler\PropsResolver
+    - Bladestan\Compiler\FileNameAndLineNumberAddingPreCompiler
+    - Bladestan\Compiler\LivewireTagCompiler
+    - Bladestan\Compiler\SignatureExtractor
+    - Bladestan\Compiler\SignatureMerger
+    - Bladestan\Compiler\TypeStringValidator
+    - Bladestan\NodeAnalyzer\TemplateVariableTypesResolver
     - Bladestan\PhpParser\NodeVisitor\BladeLineNumberNodeVisitor
     - Bladestan\PhpParser\ArrayStringToArrayConverter
+    - Bladestan\PhpParser\SimplePhpParser
+    - Bladestan\Discovery\TemplateDiscovery
 
     -
         class: Bladestan\PhpParser\NodeVisitor\ViewFunctionArgumentsNodeVisitor
         tags:
             - phpstan.parser.richParserNodeVisitor
 
+    # What results depend on besides code PHPStan can see. The rules declare
+    # these per file, so a change only re-analyses the files it affects.
     -
-        class: Bladestan\PHPStan\BladeSignatureCacheMetaExtension
+        class: Bladestan\PHPStan\TemplateSignatureValueExtension
+        arguments:
+            currentWorkingDirectory: %currentWorkingDirectory%
         tags:
-            - phpstan.resultCacheMetaExtension
+            - phpstan.resultCacheValueExtension
+
+    -
+        class: Bladestan\PHPStan\BladeEnvironmentValueExtension
+        tags:
+            - phpstan.resultCacheValueExtension

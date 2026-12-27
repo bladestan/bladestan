@@ -5,6 +5,99 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Analysis is now template-centric: each Blade template compiles once and is
+analysed on its own, against the variables it declares, instead of being
+recompiled and re-analysed at every `view()` call. A template rendered from
+many places is now checked once instead of once per call site, which is
+considerably faster, and two call sites passing different types can no longer
+produce contradictory errors on the same line. A template nothing renders is
+analysed too. See [`UPGRADE.md`](UPGRADE.md) for migrating from 0.11.
+
+### Added
+
+- Templates declare the variables they expect with a `@bladestan-signature`
+  docblock, and everything that renders or includes them is validated against
+  it.
+- `bladestan:generate-signatures` artisan command to generate signatures from
+  existing usage.
+- `@bladestan-component` names the component a view belongs to, for a component
+  whose `render()` returns a view under another name.
+- Views rendered through `Mail::send()` and `Route::view()` are recognised.
+- What is passed to an anonymous component's tag is validated against the
+  component's signature.
+- Bladestan warns when a view directory is missing from PHPStan's analysed
+  `paths`. Silence it with
+  `parameters.bladestan.reportUnanalysedTemplates: false`.
+- Data passed to a template with a signature is reported when Bladestan cannot
+  tell whether it holds the variables the template requires, instead of going
+  unchecked. Turn it off with `parameters.bladestan.reportUnresolvedData: false`.
+- Optional reporting of view names that cannot be determined
+  (`reportUnresolvedViewNames`) and of variables that `Route::view()` leaves to
+  the route (`reportUnresolvedRouteParameters`).
+- AI agent guidance for writing signatures, discoverable via Laravel Boost.
+
+### Changed
+
+- PHPStan 2.3 or later is now required.
+- Your view directory (`resources/views`) must now be included in PHPStan's
+  analysed `paths`.
+- Errors are reported against the `.blade.php` file and line where they occur,
+  instead of at the `view()` call, in every error format. Baselines and
+  `ignoreErrors` paths follow the template too, so regenerate an existing
+  baseline.
+- View names and data are worked out from their types, so a call no longer has
+  to be written with literals to be checked.
+- `@includeFirst` and `View::first()` check the view that is actually rendered,
+  as well as the fallback at the end of the list.
+- Changing a template no longer discards PHPStan's whole result cache. Only the
+  files the change affects are re-analysed.
+- Views rendered through Laravel's global facade aliases, such as `\View`, are
+  checked.
+
+### Removed
+
+- The `blade` error format, since every format now reports template locations.
+  Drop `--error-format=blade` from scripts and CI.
+
+### Fixed
+
+- HTML passed to a mailable's `html()` method is no longer mistaken for a view
+  name.
+- A mailable's public properties count as passed to the view named by its
+  `content()` method.
+- Variables passed through the third argument of `view()` count as passed.
+- When `->with()` sets the same variable twice, the last value is the one
+  checked.
+- Laravel's mail components, such as `<x-mail::message>`, are no longer
+  reported as missing views.
+- A Livewire component registered outside `livewire.class_namespace` is
+  resolved to the class that actually backs it.
+- Livewire's reserved tag parameters, such as `lazy` and `defer`, are no longer
+  mistaken for component properties (#196).
+- Changing Blade configuration in a service provider, such as a custom
+  directive, shared view data, or a view composer, no longer leaves stale
+  results in PHPStan's result cache.
+- Projects that change where Composer installs packages, for example through
+  `vendor-dir`, are supported.
+
+## [0.11.8] - 2026-08-01
+
+### Fixed
+
+- A string literal in a template whose text resembles a `use` statement is no
+  longer corrupted during compilation.
+- A component tag attribute whose value contains a bracket, such as a
+  Tailwind arbitrary-value class, no longer truncates the component's data
+  and fails to compile.
+- A component whose data cannot be parsed is reported as an error against the
+  template instead of aborting analysis with no file attributed.
+- A `<livewire:...>` tag attribute written in kebab-case is camelized to
+  match the property Livewire actually sets at runtime.
+- A `@livewire` or `<livewire:...>` tag with a dynamic component name is
+  skipped instead of aborting analysis of the whole template.
+
 ## [0.11.7] - 2026-07-18
 
 ### Fixed

@@ -34,8 +34,6 @@ final class TransformIncludes extends NodeVisitorAbstract
         }
 
         assert($expr->args[0] instanceof Arg);
-        assert($expr->args[1] instanceof Arg);
-        assert($expr->args[2] instanceof Arg);
 
         $condition = $expr->args[0]->value;
 
@@ -43,12 +41,16 @@ final class TransformIncludes extends NodeVisitorAbstract
             $condition = new BooleanNot($condition);
         }
 
+        // Keep the scope-forwarding argument too; TransformIncludesToViewCalls
+        // looks for it.
+        $makeArgs = array_slice($expr->args, 1);
+
         return new If_(
             $condition,
             [
                 'stmts' => [new Echo_([
                     new MethodCall(
-                        new MethodCall(new Variable('__env'), 'make', [$expr->args[1], $expr->args[2]]),
+                        new MethodCall(new Variable('__env'), 'make', $makeArgs),
                         'render'
                     ),
                 ])],
