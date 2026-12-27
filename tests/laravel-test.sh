@@ -12,6 +12,10 @@ git remote add origin "${MAILBOOK_REPO}"
 git fetch --quiet --depth 1 origin "${MAILBOOK_COMMIT}"
 git checkout --quiet FETCH_HEAD
 
+# Mailbook declares some component props with types its own tags do not satisfy.
+# Fails once the pinned commit has the fixes, so that the patch gets removed.
+git apply ../bladestan/tests/mailbook-signatures.patch
+
 composer install --quiet --prefer-dist
 composer show --direct
 

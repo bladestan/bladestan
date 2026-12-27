@@ -1,0 +1,28 @@
+diff --git a/resources/views/components/breakpoint-item.blade.php b/resources/views/components/breakpoint-item.blade.php
+index 5355af6..812f818 100644
+--- a/resources/views/components/breakpoint-item.blade.php
++++ b/resources/views/components/breakpoint-item.blade.php
+@@ -2,8 +2,8 @@
+     /**
+      * @bladestan-signature
+      * @var string $label
+-     * @var string $type
+-     * @var string $selected
++     * @var string|null $type
++     * @var array|string|null $selected
+      */
+ @endphp
+ @props(['label', 'type', 'selected'])
+diff --git a/resources/views/components/item.blade.php b/resources/views/components/item.blade.php
+index e38a28f..7f1a0e8 100644
+--- a/resources/views/components/item.blade.php
++++ b/resources/views/components/item.blade.php
+@@ -2,7 +2,7 @@
+     /**
+      * @bladestan-signature
+      * @var string $url
+-     * @var string $selected
++     * @var bool $selected
+      * @var string $label
+      * @var bool $indent
+      */
